@@ -13,7 +13,7 @@ from modules import memory, utils
 from modules.measure import EventLog, ExperimentParams, ServiceUnavailable, get_event_log, set_event_log, load_seed_message
 from modules.measure import run_state
 
-# 服务故障(额度到顶、断网等)暂停时的退出码;run_experiment.py 据此停批,等恢复后再续
+# 服务故障(额度到顶、断网等)暂停时的退出码;run_batch.py 据此停批,等恢复后再续
 EXIT_PAUSED = 75
 
 
@@ -345,6 +345,7 @@ parser.add_argument("--experiment", type=str, default="", help="JSON file of mem
 parser.add_argument("--message", type=str, default="", help="JSON file that plants the experiment message: {step, source, listener, message}")
 parser.add_argument("--seed", type=int, default=None, help="Fix structural randomness for paired experiment reproducibility")
 parser.add_argument("--temp", type=float, default=None, help="Override LLM temperature for both tiers (experiment=0, demo=0.5)")
+parser.add_argument("--model", type=str, default="", help="Model under test for both tiers (fresh runs only; resume keeps the saved model)")
 args = parser.parse_args()
 
 
@@ -370,8 +371,8 @@ if __name__ == "__main__":
     state = None
     if resume and run_state.load_state(checkpoints_folder) is not None:
         # 断点快照:回到最后一个完整的步,半步里写下的东西全部丢弃
-        if args.inject or args.message or args.seed is not None:
-            raise SystemExit("续跑沿用存档里的注入/播种计划和随机数状态,不要再传 --inject/--message/--seed")
+        if args.inject or args.message or args.seed is not None or args.model:
+            raise SystemExit("续跑沿用存档里的模型、注入/播种计划和随机数状态,不要再传 --model/--inject/--message/--seed")
         try:
             state, sim_config = run_state.restore(checkpoints_folder, events_path)
         except run_state.CannotResume as e:
@@ -422,11 +423,18 @@ if __name__ == "__main__":
     params.apply_to_agent_config(agent_base)
 
     # 采样温度覆盖:实验跑批 --temp 0,演示 --temp 0.5(覆盖旗舰与快速两档)
+    think = sim_config.setdefault("agent_base", {}).setdefault("think", {})
     if args.temp is not None:
-        think = sim_config.setdefault("agent_base", {}).setdefault("think", {})
         for key in ("llm", "llm_fast"):
             if key in think:
                 think[key]["temperature"] = args.temp
+    # 被测模型(实验因子"模型"):两档都换成同一个,存档里记下,续跑沿用
+    if args.model:
+        if resume:
+            raise SystemExit("续跑沿用存档里的模型,不要再传 --model")
+        for key in ("llm", "llm_fast"):
+            if key in think:
+                think[key]["model"] = args.model
 
     static_root = "frontend/static"
 
@@ -450,7 +458,7 @@ if __name__ == "__main__":
         reason = str(e) or type(e).__name__
         run_state.record_pause(checkpoints_folder, step, reason)
         print("[暂停] {}".format(reason[:300]))
-        print("进度已保存到第 {} 步。服务恢复后重新运行 run_experiment.py,或 "
+        print("进度已保存到第 {} 步。服务恢复后重新运行 run_batch.py,或 "
               "python start.py --name {} --resume --step <剩余步数> 继续。".format(step, name))
         sys.exit(EXIT_PAUSED)
     except BaseException as e:

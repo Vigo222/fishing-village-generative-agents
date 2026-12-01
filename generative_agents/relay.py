@@ -139,6 +139,7 @@ if __name__ == "__main__":
     parser.add_argument("--spec", type=str, required=True, help="relay chain spec JSON")
     parser.add_argument("--experiment", type=str, default="", help="experiment parameters JSON; empty=use data/config.json")
     parser.add_argument("--temp", type=float, default=None)
+    parser.add_argument("--model", type=str, default="", help="model under test for both tiers")
     parser.add_argument("--verbose", type=str, default="info")
     args = parser.parse_args()
 
@@ -147,10 +148,13 @@ if __name__ == "__main__":
     if args.experiment:
         with open(args.experiment, "r", encoding="utf-8") as f:
             agent_config["experiment"] = json.load(f)
-    if args.temp is not None:
-        for key in ("llm", "llm_fast"):
-            if key in agent_config["think"]:
-                agent_config["think"][key]["temperature"] = args.temp
+    for key in ("llm", "llm_fast"):
+        if key not in agent_config["think"]:
+            continue
+        if args.temp is not None:
+            agent_config["think"][key]["temperature"] = args.temp
+        if args.model:
+            agent_config["think"][key]["model"] = args.model
 
     out_dir = "results/relay/{}".format(args.name)
     if os.path.exists(out_dir):

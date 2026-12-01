@@ -67,7 +67,31 @@ python score.py --events results/relay/xxx/events.jsonl --facts facts.json --out
 写一条 `llm_failure` 事件,运行中止并在 `run_end` 里标 `valid: false`。`score.py` 拒绝给无效或没跑完的运行打分。
 模型输出不合格(空、不在候选列表里)同样先重试、耗尽即失败。向量检索出错也不再吞成"空结果"。
 
-## 6. 测试
+## 6. 正式跑批、暂停与续跑
+
+`run_batch.py` 列出设计文档第 3、4 节的 260 次运行(48 个条件 × 5 个种子 + 4 项对照 × 5),逐个跑:
+
+```
+python run_batch.py --dry-run --steps 12
+python run_batch.py --steps 12 --keys-file <密钥文件>
+```
+
+- 模型走 OpenKodo(`OPENKODO_API_KEY`),向量模型和评分模型走硅基流动(`SILICONFLOW_API_KEY`)。
+  密钥文件每行一个 `KEY=VALUE`,只传给子进程。
+- 每个条件的 5 个种子轮流用同类的 3 条消息(1、2、3、1、2)。种子决定人员顺序:接力链按这个顺序传,
+  自然相遇由排第一的人在第 1 步听到消息。
+- `--steps` 是自然相遇的步数(每步 10 分钟),试跑后再定,没给就拒绝跑自然相遇。
+- **服务故障暂停,不判无效。** 额度到顶(`model_monthly_limit`、`insufficient_credits`、
+  `subscription_required`)立即停;限流、断网、5xx、密钥失效先按原来的退避重试,仍失败再停。
+  停下时退出码 75,不写 `run_end`,原因记在运行目录的 `pauses.jsonl`;`run_batch.py` 随即不再开新的运行。
+  模型输出本身不合格仍按第 5 节作废。
+- **每步一份完整快照。** 自然相遇每跑完一步,把配置、对话、全部记忆索引、事件日志长度、随机数状态、
+  没执行的播种/注入计划存进 `snapshots/`,最后替换 `state.json`(提交点)。续跑时回到最后一个完整的步,
+  半步里写下的事件和记忆全部丢弃重做,事件日志仍只有一个 `run_start` 和一个 `run_end`。
+  所以断电、关机、强杀进程都不影响,恢复后重跑同一条 `run_batch.py` 命令即可。接力链只要几分钟,没跑完就整条重跑。
+- 判为无效的运行不会被重跑,在 `results/batch/manifest.json` 里标 `INVALID`。
+
+## 7. 测试
 
 ```
 cd generative_agents && python -m pytest tests

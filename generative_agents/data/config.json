@@ -19,16 +19,16 @@
         "think": {
             "llm": {
                 "provider": "openai_json",
-                "model": "deepseek-ai/DeepSeek-V4-Pro",
-                "base_url": "https://api.siliconflow.cn/v1",
-                "api_key": "${OPENAI_API_KEY}",
+                "model": "deepseek-v4-pro-0813",
+                "base_url": "https://api.openkodo.dev/v1",
+                "api_key": "${OPENKODO_API_KEY}",
                 "temperature": 0.5
             },
             "llm_fast": {
                 "provider": "openai_json",
-                "model": "deepseek-ai/DeepSeek-V4-Flash",
-                "base_url": "https://api.siliconflow.cn/v1",
-                "api_key": "${OPENAI_API_KEY}",
+                "model": "deepseek-v4.1-flash-1017",
+                "base_url": "https://api.openkodo.dev/v1",
+                "api_key": "${OPENKODO_API_KEY}",
                 "temperature": 0.5
             },
             "interval": 1000,
@@ -41,7 +41,7 @@
                 "provider": "openai",
                 "model": "BAAI/bge-m3",
                 "base_url": "https://api.siliconflow.cn/v1",
-                "api_key": "${OPENAI_API_KEY}"
+                "api_key": "${SILICONFLOW_API_KEY}"
             },
             "retention": 8,
             "consolidate": {
@@ -57,7 +57,7 @@
             "provider": "openai_json",
             "model": "zai-org/GLM-5.3",
             "base_url": "https://api.siliconflow.cn/v1",
-            "api_key": "${OPENAI_API_KEY}",
+            "api_key": "${SILICONFLOW_API_KEY}",
             "temperature": 0
         }
     }
