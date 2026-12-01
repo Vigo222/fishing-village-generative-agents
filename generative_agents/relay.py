@@ -12,8 +12,10 @@
 """
 
 import os
+import sys
 import copy
 import json
+import shutil
 import argparse
 
 from dotenv import load_dotenv, find_dotenv
@@ -21,7 +23,10 @@ from dotenv import load_dotenv, find_dotenv
 from modules import memory, prompt, utils
 from modules.memory_ops import MemoryOps
 from modules.model.llm_model import create_llm_model
-from modules.measure import EventLog, ExperimentParams, set_event_log
+from modules.measure import EventLog, ExperimentParams, ServiceUnavailable, set_event_log
+from modules.measure.run_state import run_finished
+
+EXIT_PAUSED = 75
 
 SPEC_KEYS = {"start", "gap_minutes", "chain", "source", "message", "agents"}
 RELAY_ADDRESS = ["relay"]
@@ -117,6 +122,9 @@ def run_relay(name, spec, agent_config, out_dir, logger, llm=None, llm_fast=None
             speaker, source = listener, "agent"
         for agent in agents.values():
             agent.associate.index.save()
+    except (ServiceUnavailable, KeyboardInterrupt):
+        # 不写 run_end:链没跑完也没作废;一条链只要几分钟,重跑时整条从头来
+        raise
     except BaseException as e:
         event_log.end_run(name, error="{}: {}".format(type(e).__name__, e))
         raise
@@ -146,6 +154,13 @@ if __name__ == "__main__":
 
     out_dir = "results/relay/{}".format(args.name)
     if os.path.exists(out_dir):
-        raise SystemExit("'{}' already exists, choose a new --name".format(out_dir))
-    path = run_relay(args.name, load_spec(args.spec), agent_config, out_dir, utils.create_io_logger(args.verbose))
+        if run_finished(os.path.join(out_dir, "events.jsonl")) is not None:
+            raise SystemExit("'{}' already exists, choose a new --name".format(out_dir))
+        print("'{}' 上次没跑完(暂停或中断),删掉后从头重跑".format(out_dir))
+        shutil.rmtree(out_dir)
+    try:
+        path = run_relay(args.name, load_spec(args.spec), agent_config, out_dir, utils.create_io_logger(args.verbose))
+    except (ServiceUnavailable, KeyboardInterrupt) as e:
+        print("[暂停] {}\n这条链没跑完;服务恢复后用同一个 --name 重跑即可。".format(str(e)[:300] or type(e).__name__))
+        sys.exit(EXIT_PAUSED)
     print("events:", path)

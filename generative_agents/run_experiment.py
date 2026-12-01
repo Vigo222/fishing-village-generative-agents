@@ -6,6 +6,8 @@
 - 崩溃隔离:每轮以子进程跑 start.py,一轮挂不拖垮整批;记录崩在哪个 seed/哪一步。
 - 幂等补跑:已完成(达 target_step)跳过;部分完成用 --resume 续(resume 位置已修,不漂移);
   未开始则全新跑。次日重跑本脚本即自动补齐未完成轮次。
+- 暂停:某轮因额度到顶/断网等服务故障停下(退出码 75)时,整批停止、不再开新轮;
+  每轮每步都有完整快照,关机重启后重跑本脚本即从各轮最后一个完整的步接着跑。
 用法:python run_experiment.py            # 跑全部未完成轮次
       python run_experiment.py --dry-run  # 只看计划与调用量估算,不实际跑
 """
@@ -13,12 +15,16 @@ import os
 import sys
 import json
 import glob
+import shutil
 import argparse
+import threading
 import subprocess
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from dotenv import load_dotenv
+
+from modules.measure import run_state
 
 sys.stdout.reconfigure(encoding="utf-8")
 load_dotenv(".env")  # 显式路径(cwd=generative_agents),避开 Py3.14 find_dotenv 的栈帧问题
@@ -44,9 +50,14 @@ TEMP = 0
 CKPT = "results/checkpoints"
 MANIFEST = "results/experiment_manifest.json"
 N_AGENTS = 5 + 1              # 5 居民 + 注入分身(注入后)
+EXIT_PAUSED = 75              # 与 start.py 一致
+PAUSED = threading.Event()    # 有一轮暂停后不再开新轮
 
 
 def last_step(name):
+    state = run_state.load_state(f"{CKPT}/{name}")
+    if state is not None:
+        return state["step"]
     files = glob.glob(f"{CKPT}/{name}/simulate-*.json")
     steps = []
     for f in files:
@@ -65,16 +76,27 @@ def estimate_calls(arm):
 
 def run_one(arm, seed, dry):
     name = f"exp-{arm}-s{seed}"
+    folder = f"{CKPT}/{name}"
+    if PAUSED.is_set():
+        return {"arm": arm, "seed": seed, "name": name, "status": "not-started", "last_step": last_step(name)}
+    finished = run_state.run_finished(f"{folder}/events.jsonl")
+    if finished is False:
+        return {"arm": arm, "seed": seed, "name": name, "status": "INVALID", "last_step": last_step(name)}
     done = last_step(name)
-    if done >= TARGET_STEP:
+    if done >= TARGET_STEP and finished:
         return {"arm": arm, "seed": seed, "name": name, "status": "skip-done", "last_step": done}
+    has_state = run_state.load_state(folder) is not None
+    if os.path.isdir(folder) and not has_state and done == 0 and not dry:
+        # 第 0 步快照都没存下就停了(刚启动就关机):没有任何进度,清掉重来
+        shutil.rmtree(folder)
     base = [sys.executable, "start.py", "--name", name, "--reflect", arm,
             "--temp", str(TEMP), "--stride", str(STRIDE), "--verbose", "warn", "--log", "run.log"]
-    if done == 0:
+    if done == 0 and not has_state:
         cmd = base + ["--inject", INJECT, "--seed", str(seed), "--step", str(TARGET_STEP)]
         mode = "fresh"
     else:
-        cmd = base + ["--resume", "--step", str(TARGET_STEP - done)]  # 补跑剩余步(不再注入)
+        # 注入计划、随机数状态都从快照恢复;剩 0 步时只补写结尾
+        cmd = base + ["--resume", "--step", str(max(TARGET_STEP - done, 0))]
         mode = f"resume-from-{done}"
     est = estimate_calls(arm)
     key = key_for_seed(seed)
@@ -90,7 +112,13 @@ def run_one(arm, seed, dry):
     with open(f"results/batch_logs/{name}.log", "a", encoding="utf-8") as f:
         rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
     now = last_step(name)
-    status = "done" if now >= TARGET_STEP else "FAILED"
+    if rc == EXIT_PAUSED:
+        PAUSED.set()
+        print(f"||| [{arm} seed{seed}] 服务暂不可用(额度到顶/断网等),停在 step {now}/{TARGET_STEP}。"
+              f"整批暂停;恢复后(关机重启也行)重跑本脚本即从 step {now} 接着跑。")
+        return {"arm": arm, "seed": seed, "name": name, "status": "PAUSED",
+                "last_step": now, "returncode": rc, "mode": mode, "est_calls": est}
+    status = "done" if now >= TARGET_STEP and rc == 0 else "FAILED"
     if status == "FAILED":
         print(f"!!! [{arm} seed{seed}] 崩溃/未完成:止步 step {now}/{TARGET_STEP},returncode={rc}。"
               f"已隔离,继续下一轮;次日重跑本脚本将从 step {now} 用 resume 补跑。")
@@ -126,6 +154,8 @@ def main():
     for r in results:
         print(f"  {r['name']}: {r['status']}" +
               (f" (step {r.get('last_step')}, {r.get('key','')})" if "last_step" in r else ""))
+    if PAUSED.is_set():
+        print("\n|||  本批因服务故障暂停。各轮进度已存盘,恢复后重跑本脚本即可继续。")
     failed = [r for r in results if r["status"] == "FAILED"]
     print(f"\n完成 {sum(r['status']=='done' for r in results)} / 跳过 {sum(r['status']=='skip-done' for r in results)}"
           f" / 失败 {len(failed)}。manifest: {MANIFEST}")

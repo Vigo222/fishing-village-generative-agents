@@ -5,5 +5,5 @@
 
 from .eventlog import EventLog, get_event_log, set_event_log, read_events, SCHEMA_VERSION
 from .params import ExperimentParams
-from .errors import LLMCallError
+from .errors import LLMCallError, ServiceUnavailable, ServiceHTTPError, is_service_error, needs_stop_now
 from .seed import load_seed_message
