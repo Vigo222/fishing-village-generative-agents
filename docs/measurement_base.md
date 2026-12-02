@@ -72,8 +72,8 @@ python score.py --events results/relay/xxx/events.jsonl --facts facts.json --out
 `run_batch.py` 列出设计文档第 3、4 节的 260 次运行(48 个条件 × 5 个种子 + 4 项对照 × 5),逐个跑:
 
 ```
-python run_batch.py --dry-run --steps 12
-python run_batch.py --steps 12 --keys-file <密钥文件>
+python run_batch.py --tag formal1 --dry-run --steps 12
+python run_batch.py --tag formal1 --steps 12 --keys-file <密钥文件>
 ```
 
 - 模型走 OpenKodo(`OPENKODO_API_KEY`),向量模型和评分模型走硅基流动(`SILICONFLOW_API_KEY`)。
@@ -81,6 +81,8 @@ python run_batch.py --steps 12 --keys-file <密钥文件>
 - 每个条件的 5 个种子轮流用同类的 3 条消息(1、2、3、1、2)。种子决定人员顺序:接力链按这个顺序传,
   自然相遇由排第一的人在第 1 步听到消息。
 - `--steps` 是自然相遇的步数(每步 10 分钟),试跑后再定,没给就拒绝跑自然相遇。
+- 正式运行必须提供 `--tag`。标签会加在运行名前，续跑时使用同一个标签。
+  带标签的预览也会生成清单，省略标签时预览已有未加标签的结果并打印统计。
 - **服务故障暂停,不判无效。** 额度到顶(`model_monthly_limit`、`insufficient_credits`、
   `subscription_required`)立即停;限流、断网、5xx、密钥失效先按原来的退避重试,仍失败再停。
   停下时退出码 75,不写 `run_end`,原因记在运行目录的 `pauses.jsonl`;`run_batch.py` 随即不再开新的运行。
@@ -89,7 +91,7 @@ python run_batch.py --steps 12 --keys-file <密钥文件>
   没执行的播种/注入计划存进 `snapshots/`,最后替换 `state.json`(提交点)。续跑时回到最后一个完整的步,
   半步里写下的事件和记忆全部丢弃重做,事件日志仍只有一个 `run_start` 和一个 `run_end`。
   所以断电、关机、强杀进程都不影响,恢复后重跑同一条 `run_batch.py` 命令即可。接力链只要几分钟,没跑完就整条重跑。
-- 判为无效的运行不会被重跑,在 `results/batch/manifest.json` 里标 `INVALID`。
+- 判为无效的运行不会被重跑,在 `results/batch/<标签>/manifest.json` 里标 `INVALID`。
 
 ## 7. 测试
 

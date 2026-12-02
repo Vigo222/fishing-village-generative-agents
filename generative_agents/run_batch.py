@@ -10,9 +10,9 @@
 - 模型调用失败(模型输出的问题)判为无效的运行不会重跑,在清单里标 INVALID。
 
 用法:
-    python run_batch.py --dry-run --steps 12                  # 只列计划
-    python run_batch.py --steps 12 --keys-file D:/keys.txt   # 跑全部未完成的运行
-    python run_batch.py --only "core-flash-*-seed1" --steps 12
+    python run_batch.py --tag formal1 --dry-run --steps 12  # 检查正式批次
+    python run_batch.py --tag formal1 --steps 12 --keys-file D:/keys.txt
+    python run_batch.py --tag formal1 --only "core-flash-*-seed1" --steps 12
 密钥文件每行一个 KEY=VALUE(OPENKODO_API_KEY、SILICONFLOW_API_KEY),只传给子进程,不打印、不落盘。
 """
 
@@ -21,6 +21,7 @@ import fnmatch
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -159,8 +160,8 @@ def _write(path, data):
     return path
 
 
-def write_inputs(run):
-    folder = os.path.join(BATCH_DIR, "inputs", run.name)
+def write_inputs(run, batch_dir):
+    folder = os.path.join(batch_dir, "inputs", run.name)
     files = {"params": _write(os.path.join(folder, "params.json"), experiment_params(run))}
     if run.mode == "relay":
         files["spec"] = _write(os.path.join(folder, "relay.json"), relay_spec(run))
@@ -202,7 +203,7 @@ def command(run, steps, status, done, files):
             "--verbose", "warn", "--log", "run.log"]
 
 
-def run_one(run, steps, env, dry):
+def run_one(run, steps, env, dry, batch_dir):
     status, done = progress(run)
     row = {"name": run.name, "mode": run.mode, "last_step": done}
     if status == "done" and (run.mode == "relay" or done >= steps):
@@ -218,12 +219,13 @@ def run_one(run, steps, env, dry):
     if run.mode == "natural" and status == "fresh" and os.path.isdir(os.path.join(CKPT, run.name)):
         # 第 0 步快照都没存下就停了(刚启动就关机):没有任何进度,清掉重来
         shutil.rmtree(os.path.join(CKPT, run.name))
-    files = write_inputs(run)
+    files = write_inputs(run, batch_dir)
     cmd = command(run, steps, status, done, files)
-    os.makedirs(os.path.join(BATCH_DIR, "logs"), exist_ok=True)
+    log_dir = os.path.join(batch_dir, "logs")
+    os.makedirs(log_dir, exist_ok=True)
     print(">>> {} {}{} {:%H:%M:%S}".format(
         run.name, status, " from step {}".format(done) if status == "resume" else "", datetime.now()), flush=True)
-    with open(os.path.join(BATCH_DIR, "logs", run.name + ".log"), "a", encoding="utf-8") as f:
+    with open(os.path.join(log_dir, run.name + ".log"), "a", encoding="utf-8") as f:
         rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
     after, step = progress(run)
     row.update(last_step=step, returncode=rc)
@@ -250,11 +252,21 @@ def load_keys(path):
     return keys
 
 
-def select(runs, patterns):
+def select(runs, patterns, tag=None):
     if not patterns:
         return runs
     pats = [p.strip() for p in patterns.split(",") if p.strip()]
-    return [r for r in runs if any(fnmatch.fnmatchcase(r.name, p) for p in pats)]
+    return [r for r in runs if any(fnmatch.fnmatchcase(r.name, p) or
+                                    (tag and fnmatch.fnmatchcase(f"{tag}-{r.name}", p))
+                                    for p in pats)]
+
+
+def batch_tag(value: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value):
+        raise argparse.ArgumentTypeError("批次标签用小写英文字母或数字开头，只能含小写字母、数字、- 和 _")
+    if re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[0-9]", value):
+        raise argparse.ArgumentTypeError("批次标签不能使用 Windows 保留设备名")
+    return value
 
 
 def main():
@@ -265,12 +277,19 @@ def main():
     ap.add_argument("--only", type=str, default="", help="只跑名字匹配的运行,逗号分隔的通配符")
     ap.add_argument("--keys-file", type=str, default="", help="KEY=VALUE 格式的密钥文件")
     ap.add_argument("--concurrency", type=int, default=1, help="同时跑几次运行(各自独立进程)")
+    ap.add_argument("--tag", type=batch_tag, help="正式批次标签，例如 formal1；正式运行必须提供")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    runs = select(plan_runs(), args.only)
+    if not args.dry_run and not args.tag:
+        ap.error("正式运行必须指定 --tag，例如 --tag formal1")
+    runs = select(plan_runs(), args.only, args.tag)
     if not runs:
         raise SystemExit("--only 没有匹配到任何运行")
+    batch_dir = BATCH_DIR
+    if args.tag:
+        batch_dir = os.path.join(BATCH_DIR, args.tag)
+        runs = [replace(r, name=f"{args.tag}-{r.name}") for r in runs]
     if any(r.mode == "natural" for r in runs) and not args.steps:
         raise SystemExit("自然相遇的仿真时长还没定,用 --steps 指定步数(每步 10 分钟)")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -284,15 +303,14 @@ def main():
     steps = args.steps or 0
     if args.concurrency > 1 and not args.dry_run:
         with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
-            results = list(ex.map(lambda r: run_one(r, steps, env, False), runs))
+            results = list(ex.map(lambda r: run_one(r, steps, env, False, batch_dir), runs))
     else:
-        results = [run_one(r, steps, env, args.dry_run) for r in runs]
+        results = [run_one(r, steps, env, args.dry_run, batch_dir) for r in runs]
 
-    os.makedirs(BATCH_DIR, exist_ok=True)
-    with open(os.path.join(BATCH_DIR, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump({"time": datetime.now().isoformat(timespec="seconds"), "steps": args.steps,
-                   "runs": [dict(asdict(r), **res) for r, res in zip(runs, results)]},
-                  f, ensure_ascii=False, indent=2)
+    if args.tag:
+        _write(os.path.join(batch_dir, "manifest.json"),
+               {"time": datetime.now().isoformat(timespec="seconds"), "steps": args.steps,
+                "runs": [dict(asdict(r), **res) for r, res in zip(runs, results)]})
     counts = {}
     for res in results:
         counts[res["status"]] = counts.get(res["status"], 0) + 1
