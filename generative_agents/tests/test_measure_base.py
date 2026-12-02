@@ -156,18 +156,33 @@ def test_fact_slots_cannot_enter_a_run(tmp_path):
 
 
 def test_scoring_reads_only_the_event_log(tmp_path, agent_config):
-    _, events = run(tmp_path, agent_config, FakeLLM(), reflect=False)
+    spec, events = run(tmp_path, agent_config, FakeLLM(), reflect=False)
     facts = [{"id": "place", "statement": "图书馆二楼"}, {"id": "none", "statement": "不存在"}]
     seen = []
 
-    def judge(fact, text):
+    def judge(slots, text, originals):
+        assert slots == facts
+        assert originals == [spec["message"]]
         seen.append(text)
-        return fact == "图书馆二楼" and "图书馆二楼" in text  # 假评分员,仅用于测试流程
+        status = "retained" if "图书馆二楼" in text else "missing"
+        return score.TextJudgment(
+            facts=[
+                score.FactJudgment(fact_id="place", status=status, partial=False),
+                score.FactJudgment(fact_id="none", status="missing", partial=False),
+            ],
+            additions=[],
+        )
 
     result = score.score_events(events, facts, judge)
     assert set(result["summary"]) == {"said", "stored", "retrieved"}
-    assert result["summary"]["said"] == {"present": 1, "total": 6, "retention": 1 / 6}
-    assert len(result["rows"]) == (3 + 3 + 2) * 2
+    assert result["summary"]["said"] == {
+        "present": 0, "changed": 0, "missing": 4, "partial": 0, "total": 4, "retention": 0,
+    }
+    assert len(result["rows"]) == (2 + 3 + 2) * 2
+    assert result["originals"][0]["agent"] == "通知员"
+    assert result["originals"][0]["listener"] == "甲"
+    assert result["originals"][0]["text"] == seen[0]
+    assert result["originals"][0]["facts"][0]["status"] == "retained"
 
 
 def test_seed_message_spec_rejects_fact_slots(tmp_path):

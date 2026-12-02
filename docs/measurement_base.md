@@ -56,8 +56,10 @@
 python score.py --events results/relay/xxx/events.jsonl --facts facts.json --out scores.json
 ```
 
-`score.py` 对日志里每条"说出的话 / 写入的记忆 / 取回的记忆 / 反思"逐条事实让评分模型判断是否保留,
-输出逐条判定和各环节保留率。评分模型在 `data/config.json` 的 `scoring.llm` 里配置,和被测模型相同时 `score.py` 拒绝运行。
+`score.py` 对日志中的居民发言、写入记忆、取回记忆和反思逐条核对事实。
+在 `rows` 中，`status` 区分保留、改错和缺失。缺失但仍正确表达了部分内容时，`partial` 为真。
+`originals` 保存实验给定的原话和首听者，`summary` 只统计居民各环节，`additions` 单独保存新增的通知内容。
+评分模型在 `data/config.json` 的 `scoring.llm` 中配置。评分模型与被测模型相同时，`score.py` 拒绝运行。
 仿真和接力链的输入里没有事实槽(接力链说明文件多出任何字段会直接报错),
 所以事实槽不可能进入提示词或记忆。
 
