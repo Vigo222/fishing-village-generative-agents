@@ -6,7 +6,9 @@ import re
 import requests
 from magentic import prompt
 
-from modules.measure.errors import LLMCallError
+from modules.measure.errors import (
+    LLMCallError, ServiceHTTPError, ServiceUnavailable, is_service_error, needs_stop_now,
+)
 
 
 def resolve_env(value):
@@ -43,6 +45,7 @@ class LLMModel:
         **kwargs
     ):
         response, last_error = None, "callback rejected the model output"
+        last_service = False
         self._summary.setdefault(caller, [0, 0, 0])
         for attempt in range(retry):
             try:
@@ -56,6 +59,9 @@ class LLMModel:
             except Exception as e:
                 msg = str(e)
                 last_error = msg
+                last_service = is_service_error(e)
+                if needs_stop_now(e):
+                    raise ServiceUnavailable("llm", "{} ({})".format(msg, self._model)) from e
                 # 限流类错误(RPM/上游饱和/余额抖动)用更长的指数退避以等过限流窗口;
                 # 其余错误用较短退避。退避上限 60s。
                 rate_limited = any(
@@ -67,13 +73,16 @@ class LLMModel:
                 time.sleep(backoff)
                 response = None
                 continue
+            last_service = False
             if response is not None:
                 break
         pos = 2 if response is None else 1
         self._summary["total"][pos] += 1
         self._summary[caller][pos] += 1
         if response is None:
-            # 重试耗尽:不返回任何替代值
+            # 重试耗尽:不返回任何替代值。最后一次是服务故障时运行暂停而不是作废
+            if last_service:
+                raise ServiceUnavailable("llm", "{} ({})".format(last_error, self._model))
             raise LLMCallError(caller, self._model, retry, last_error)
         return response
 
@@ -257,9 +266,7 @@ class OpenAIJSONModel(LLMModel):
             timeout=300,
         )
         if response.status_code != 200:
-            raise RuntimeError(
-                "HTTP {}: {}".format(response.status_code, response.text[:200])
-            )
+            raise ServiceHTTPError(response.status_code, response.text)
         return response.json()
 
     def _completion(self, prompt, return_type, temperature=None):

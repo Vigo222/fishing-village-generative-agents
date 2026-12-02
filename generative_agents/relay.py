@@ -12,8 +12,10 @@
 """
 
 import os
+import sys
 import copy
 import json
+import shutil
 import argparse
 
 from dotenv import load_dotenv, find_dotenv
@@ -21,7 +23,10 @@ from dotenv import load_dotenv, find_dotenv
 from modules import memory, prompt, utils
 from modules.memory_ops import MemoryOps
 from modules.model.llm_model import create_llm_model
-from modules.measure import EventLog, ExperimentParams, set_event_log
+from modules.measure import EventLog, ExperimentParams, ServiceUnavailable, set_event_log
+from modules.measure.run_state import run_finished
+
+EXIT_PAUSED = 75
 
 SPEC_KEYS = {"start", "gap_minutes", "chain", "source", "message", "agents"}
 RELAY_ADDRESS = ["relay"]
@@ -68,16 +73,7 @@ class RelayAgent(MemoryOps):
 
     def hear(self, speaker, text, conversation_id, event_log, source):
         """听到一句话并存进记忆;逐字原文只进事件日志。"""
-        self.conversation_id = conversation_id
-        event_log.log(
-            "utterance", conversation_id=conversation_id, turn=0,
-            speaker=speaker, listener=self.name, text=text, source=source,
-        )
-        chats = [(speaker, text)]
-        stored = self._chat_memory_text(chats)
-        event = memory.Event(self.name, "对话", speaker, describe=stored, address=RELAY_ADDRESS)
-        self._add_concept("chat", event)
-        self.chats.extend(self._readable_chats(chats, stored, speaker))
+        self.hear_message(speaker, text, conversation_id, source)
         if self.params.reflect:
             self._reflect_chats()
         self.chats = []
@@ -126,6 +122,9 @@ def run_relay(name, spec, agent_config, out_dir, logger, llm=None, llm_fast=None
             speaker, source = listener, "agent"
         for agent in agents.values():
             agent.associate.index.save()
+    except (ServiceUnavailable, KeyboardInterrupt):
+        # 不写 run_end:链没跑完也没作废;一条链只要几分钟,重跑时整条从头来
+        raise
     except BaseException as e:
         event_log.end_run(name, error="{}: {}".format(type(e).__name__, e))
         raise
@@ -140,6 +139,7 @@ if __name__ == "__main__":
     parser.add_argument("--spec", type=str, required=True, help="relay chain spec JSON")
     parser.add_argument("--experiment", type=str, default="", help="experiment parameters JSON; empty=use data/config.json")
     parser.add_argument("--temp", type=float, default=None)
+    parser.add_argument("--model", type=str, default="", help="model under test for both tiers")
     parser.add_argument("--verbose", type=str, default="info")
     args = parser.parse_args()
 
@@ -148,13 +148,23 @@ if __name__ == "__main__":
     if args.experiment:
         with open(args.experiment, "r", encoding="utf-8") as f:
             agent_config["experiment"] = json.load(f)
-    if args.temp is not None:
-        for key in ("llm", "llm_fast"):
-            if key in agent_config["think"]:
-                agent_config["think"][key]["temperature"] = args.temp
+    for key in ("llm", "llm_fast"):
+        if key not in agent_config["think"]:
+            continue
+        if args.temp is not None:
+            agent_config["think"][key]["temperature"] = args.temp
+        if args.model:
+            agent_config["think"][key]["model"] = args.model
 
     out_dir = "results/relay/{}".format(args.name)
     if os.path.exists(out_dir):
-        raise SystemExit("'{}' already exists, choose a new --name".format(out_dir))
-    path = run_relay(args.name, load_spec(args.spec), agent_config, out_dir, utils.create_io_logger(args.verbose))
+        if run_finished(os.path.join(out_dir, "events.jsonl")) is not None:
+            raise SystemExit("'{}' already exists, choose a new --name".format(out_dir))
+        print("'{}' 上次没跑完(暂停或中断),删掉后从头重跑".format(out_dir))
+        shutil.rmtree(out_dir)
+    try:
+        path = run_relay(args.name, load_spec(args.spec), agent_config, out_dir, utils.create_io_logger(args.verbose))
+    except (ServiceUnavailable, KeyboardInterrupt) as e:
+        print("[暂停] {}\n这条链没跑完;服务恢复后用同一个 --name 重跑即可。".format(str(e)[:300] or type(e).__name__))
+        sys.exit(EXIT_PAUSED)
     print("events:", path)

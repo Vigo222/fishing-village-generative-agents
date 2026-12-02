@@ -42,6 +42,8 @@
 ## 3. 两种运行模式
 
 - 自然相遇: `python start.py --name xxx --experiment params.json ...`,日志在 `results/checkpoints/xxx/events.jsonl`。
+  消息用 `--message seed.json` 播种:文件只有 `step`(第几步)、`source`(场外消息源)、`listener`(哪位居民)、`message`(原文)四项,
+  多出任何字段直接报错;到那一步时这位居民"听到"原文,走的是接力链第一跳同一段代码。
 - 接力链(受控传话,源消息 → A → B → C): `python relay.py --name xxx --spec relay.json --experiment params.json`,
   日志在 `results/relay/xxx/events.jsonl`。不需要地图和日程;存储、整合、反思与自然相遇共用
   `modules/memory_ops.py` 同一份代码。接力链里只要开了反思,每次听完就反思一次(自然相遇里仍按重要性累计触发)。
@@ -54,8 +56,11 @@
 python score.py --events results/relay/xxx/events.jsonl --facts facts.json --out scores.json
 ```
 
-`score.py` 对日志里每条"说出的话 / 写入的记忆 / 取回的记忆 / 反思"逐条事实让评分模型判断是否保留,
-输出逐条判定和各环节保留率。仿真和接力链的输入里没有事实槽(接力链说明文件多出任何字段会直接报错),
+`score.py` 对日志中的居民发言、写入记忆、取回记忆和反思逐条核对事实。
+在 `rows` 中，`status` 区分保留、改错和缺失。缺失但仍正确表达了部分内容时，`partial` 为真。
+`originals` 保存实验给定的原话和首听者，`summary` 只统计居民各环节，`additions` 单独保存新增的通知内容。
+评分模型在 `data/config.json` 的 `scoring.llm` 中配置。评分模型与被测模型相同时，`score.py` 拒绝运行。
+仿真和接力链的输入里没有事实槽(接力链说明文件多出任何字段会直接报错),
 所以事实槽不可能进入提示词或记忆。
 
 ## 5. 失败处理
@@ -64,7 +69,33 @@ python score.py --events results/relay/xxx/events.jsonl --facts facts.json --out
 写一条 `llm_failure` 事件,运行中止并在 `run_end` 里标 `valid: false`。`score.py` 拒绝给无效或没跑完的运行打分。
 模型输出不合格(空、不在候选列表里)同样先重试、耗尽即失败。向量检索出错也不再吞成"空结果"。
 
-## 6. 测试
+## 6. 正式跑批、暂停与续跑
+
+`run_batch.py` 列出设计文档第 3、4 节的 260 次运行(48 个条件 × 5 个种子 + 4 项对照 × 5),逐个跑:
+
+```
+python run_batch.py --tag formal1 --dry-run --steps 12
+python run_batch.py --tag formal1 --steps 12 --keys-file <密钥文件>
+```
+
+- 模型走 OpenKodo(`OPENKODO_API_KEY`),向量模型和评分模型走硅基流动(`SILICONFLOW_API_KEY`)。
+  密钥文件每行一个 `KEY=VALUE`,只传给子进程。
+- 每个条件的 5 个种子轮流用同类的 3 条消息(1、2、3、1、2)。种子决定人员顺序:接力链按这个顺序传,
+  自然相遇由排第一的人在第 1 步听到消息。
+- `--steps` 是自然相遇的步数(每步 10 分钟),试跑后再定,没给就拒绝跑自然相遇。
+- 正式运行必须提供 `--tag`。标签会加在运行名前，续跑时使用同一个标签。
+  带标签的预览也会生成清单，省略标签时预览已有未加标签的结果并打印统计。
+- **服务故障暂停,不判无效。** 额度到顶(`model_monthly_limit`、`insufficient_credits`、
+  `subscription_required`)立即停;限流、断网、5xx、密钥失效先按原来的退避重试,仍失败再停。
+  停下时退出码 75,不写 `run_end`,原因记在运行目录的 `pauses.jsonl`;`run_batch.py` 随即不再开新的运行。
+  模型输出本身不合格仍按第 5 节作废。
+- **每步一份完整快照。** 自然相遇每跑完一步,把配置、对话、全部记忆索引、事件日志长度、随机数状态、
+  没执行的播种/注入计划存进 `snapshots/`,最后替换 `state.json`(提交点)。续跑时回到最后一个完整的步,
+  半步里写下的事件和记忆全部丢弃重做,事件日志仍只有一个 `run_start` 和一个 `run_end`。
+  所以断电、关机、强杀进程都不影响,恢复后重跑同一条 `run_batch.py` 命令即可。接力链只要几分钟,没跑完就整条重跑。
+- 判为无效的运行不会被重跑,在 `results/batch/<标签>/manifest.json` 里标 `INVALID`。
+
+## 7. 测试
 
 ```
 cd generative_agents && python -m pytest tests

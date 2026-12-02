@@ -12,6 +12,7 @@ from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core import Settings
 
 from modules import utils
+from modules.measure.errors import ServiceUnavailable, is_service_error
 
 
 class LlamaIndex:
@@ -60,6 +61,7 @@ class LlamaIndex:
         exclude_embedding_keys=None,
         id=None,
     ):
+        last = None
         for _ in range(10):
             try:
                 metadata = metadata or {}
@@ -77,8 +79,11 @@ class LlamaIndex:
                 self._index.insert_nodes([node])
                 return node
             except Exception as e:
+                last = e
                 print(f"LlamaIndex.add_node() caused an error: {e}")
                 time.sleep(5)
+        if is_service_error(last):
+            raise ServiceUnavailable("embedding", str(last)) from last
         raise RuntimeError(f"LlamaIndex.add_node() failed after 10 retries")
 
     def has_node(self, node_id):
@@ -122,12 +127,17 @@ class LlamaIndex:
         if similarity_top_k < 1:
             return []
         retriever_creator = retriever_creator or VectorIndexRetriever
-        return retriever_creator(
-            self._index,
-            similarity_top_k=similarity_top_k,
-            filters=filters,
-            node_ids=node_ids,
-        ).retrieve(text)
+        try:
+            return retriever_creator(
+                self._index,
+                similarity_top_k=similarity_top_k,
+                filters=filters,
+                node_ids=node_ids,
+            ).retrieve(text)
+        except Exception as e:
+            if is_service_error(e):
+                raise ServiceUnavailable("embedding", str(e)) from e
+            raise
 
     def query(
         self,

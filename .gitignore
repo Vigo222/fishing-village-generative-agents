@@ -167,5 +167,8 @@ cython_debug/
 .claude/
 checkpoints/
 
+# 本机密钥文件(run_batch.py --keys-file)
+keys.local.txt
+
 # 实验运行产物(渔村跑批,勿入库)
 results/compressed/fv-*

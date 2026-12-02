@@ -65,7 +65,9 @@ class Agent(MemoryOps):
         if "action" in config:
             self.action = memory.Action.from_dict(config["action"])
             tiles = self.maze.get_address_tiles(self.get_event().address)
-            config["coord"] = random.choice(list(tiles))
+            # 续跑时保留存档坐标:随机换一格会让续跑第一步里别人看到的位置和不中断时不同
+            if tuple(config.get("coord") or ()) not in tiles:
+                config["coord"] = random.choice(list(tiles))
         else:
             tile = self.maze.tile_at(config["coord"])
             address = tile.get_address("game_object", as_list=True)

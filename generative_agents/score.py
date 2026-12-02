@@ -1,7 +1,7 @@
 """跑后打分:只读结构化事件日志(events.jsonl)和事实槽答案表(facts.json)。
 
-对日志里每条带文本的事件(说出的话、写入的记忆、取回的记忆、反思),
-逐条事实判断"这段文本有没有把这条事实说对",得到信息在哪一环丢失。
+对日志里带文本的事件逐条判断事实保留、改错或缺失，另记额外的消息内容。
+实验给定的发言单列作原文基准，智能体实际说的话计入转述环节。
 判断由评分模型完成(不做关键词匹配);评分模型调用失败则整次打分报错,不出结果。
 事实槽只在这里被读取,仿真和接力链都不接触它。
 
@@ -11,9 +11,11 @@
 
 import json
 import argparse
+from pathlib import Path
 from string import Template
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, model_validator
 
 from modules.measure import read_events, SCHEMA_VERSION
 
@@ -24,6 +26,28 @@ STAGES = {
     "memory_retrieve": "retrieved",  # 说话前取回
     "reflection": "reflected",    # 反思产物
 }
+
+
+class FactJudgment(BaseModel):
+    fact_id: str
+    status: Literal["retained", "changed", "missing"]
+    partial: bool
+
+    @model_validator(mode="after")
+    def check_partial(self):
+        if self.partial and self.status != "missing":
+            raise ValueError("partial applies only to missing details")
+        return self
+
+
+class TextJudgment(BaseModel):
+    facts: list[FactJudgment]
+    additions: list[str]
+
+    def has_facts(self, fact_ids: set[str]) -> bool:
+        return len(self.facts) == len(fact_ids) and {
+            fact.fact_id for fact in self.facts
+        } == fact_ids
 
 
 def event_text(event):
@@ -51,45 +75,89 @@ def check_run(events):
 
 
 def score_events(events, facts, judge, stages=None):
-    """judge(fact_statement, text) -> bool。返回逐条判定和按环节汇总的保留率。"""
+    """judge(facts, text, original_texts) -> TextJudgment。"""
     check_run(events)
-    stages = set(stages or STAGES.values())
+    stages = set(STAGES.values() if stages is None else stages)
+    fact_ids = {fact["id"] for fact in facts}
+    if not facts or len(fact_ids) != len(facts):
+        raise ValueError("facts must be nonempty and have unique ids")
+    original_texts = [
+        event["text"] for event in events
+        if event["type"] == "utterance" and event["source"] == "scripted"
+    ]
     rows = []
+    originals = []
+    additions = []
     for e in events:
         stage = STAGES.get(e["type"])
-        if stage not in stages:
+        is_original = stage == "said" and e["source"] == "scripted"
+        if stage not in stages and not is_original:
             continue
         if e["type"] == "memory_write" and e["conversation_id"] is None:
             continue  # 与对话无关的记忆(日常事件)不在测量范围
         text = event_text(e)
+        if text.strip():
+            judgment = judge(facts, text, original_texts)
+            if not judgment.has_facts(fact_ids):
+                raise ValueError(f"event {e['seq']}: expected one judgment per fact id")
+            by_id = {fact.fact_id: fact for fact in judgment.facts}
+        else:
+            judgment = TextJudgment(facts=[], additions=[])
+            by_id = {fact_id: FactJudgment(fact_id=fact_id, status="missing", partial=False)
+                     for fact_id in fact_ids}
+        metadata = {
+            "seq": e["seq"], "stage": stage, "agent": event_agent(e),
+            "conversation_id": e.get("conversation_id"),
+        }
+        if "listener" in e:
+            metadata["listener"] = e["listener"]
+        if is_original:
+            original = {**metadata, "stage": "original", "text": text}
+            original["facts"] = [by_id[fact["id"]].model_dump() for fact in facts]
+            originals.append(original)
+            continue
         for fact in facts:
+            verdict = by_id[fact["id"]]
             rows.append({
-                "seq": e["seq"], "stage": stage, "agent": event_agent(e),
-                "conversation_id": e.get("conversation_id"),
-                "fact_id": fact["id"],
-                "present": bool(text) and judge(fact["statement"], text),
+                **metadata, **verdict.model_dump(),
+                "present": verdict.status == "retained",
             })
+        if judgment.additions:
+            additions.append({**metadata, "contents": judgment.additions})
     summary = {}
     for r in rows:
-        s = summary.setdefault(r["stage"], {"present": 0, "total": 0})
+        s = summary.setdefault(r["stage"], {
+            "present": 0, "changed": 0, "missing": 0, "partial": 0, "total": 0,
+        })
         s["total"] += 1
-        s["present"] += int(r["present"])
+        s["present"] += r["present"]
+        s["changed"] += r["status"] == "changed"
+        s["missing"] += r["status"] == "missing"
+        s["partial"] += r["partial"]
     for s in summary.values():
         s["retention"] = s["present"] / s["total"]
-    return {"rows": rows, "summary": summary}
+    return {"originals": originals, "rows": rows, "additions": additions, "summary": summary}
 
 
 def make_llm_judge(llm):
-    with open("data/prompts/score_fact.txt", "r", encoding="utf-8") as f:
-        template = Template(f.read())
+    template_path = Path(__file__).parent / "data" / "prompts" / "score_fact.txt"
+    template = Template(template_path.read_text(encoding="utf-8"))
 
-    class score_factResponse(BaseModel):
-        res: bool = Field(description="文本是否表达了该事实")
+    class ScoreFactResponse(BaseModel):
+        res: TextJudgment
 
-    def judge(fact, text):
+    def judge(facts, text, originals):
+        fact_ids = {fact["id"] for fact in facts}
         return llm.completion(
-            template.substitute(fact=fact, text=text),
-            return_type=score_factResponse, caller="score_fact",
+            template.substitute(
+                facts=json.dumps(facts, ensure_ascii=False),
+                originals=json.dumps(originals, ensure_ascii=False),
+                text=json.dumps(text, ensure_ascii=False),
+            ),
+            return_type=ScoreFactResponse, caller="score_fact",
+            callback=lambda result: (
+                result if isinstance(result, TextJudgment) and result.has_facts(fact_ids) else None
+            ),
         )
 
     return judge
@@ -109,8 +177,13 @@ if __name__ == "__main__":
     with open(args.facts, "r", encoding="utf-8") as f:
         facts = json.load(f)["facts"]
     with open("data/config.json", "r", encoding="utf-8") as f:
-        llm_config = json.load(f)["agent"]["think"]["llm"]
-    llm_config["temperature"] = 0
+        config = json.load(f)
+    # 打分模型必须和被测模型不同,否则是模型给自己打分
+    llm_config = config["scoring"]["llm"]
+    think = config["agent"]["think"]
+    tested = {think[k]["model"] for k in ("llm", "llm_fast") if k in think}
+    if llm_config["model"] in tested:
+        raise SystemExit("scoring model '{}' is also a model under test".format(llm_config["model"]))
     result = score_events(read_events(args.events), facts, make_llm_judge(create_llm_model(llm_config)))
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
