@@ -52,6 +52,17 @@ def test_order_is_shuffled_by_seed_and_shared_across_conditions():
     assert len(run_batch.order_for(1, 20)) == 20
 
 
+def test_agents20_control_differs_from_baseline_only_in_headcount():
+    runs = {r.name: r for r in run_batch.plan_runs()}
+    for seed in run_batch.SEEDS:
+        base = runs["core-pro-s100-ron-natural-hard-seed{}".format(seed)]
+        big = runs["ctl-agents20-seed{}".format(seed)]
+        assert run_batch.seed_message(big) == run_batch.seed_message(base)
+        order20 = run_batch.order_for(seed, 20)
+        assert order20[:10] == run_batch.order_for(seed, 10)
+        assert sorted(order20) == sorted(run_batch.roster(20))
+
+
 def test_generated_inputs_pass_the_entry_point_checks(tmp_path, monkeypatch):
     monkeypatch.setattr(run_batch, "BATCH_DIR", str(tmp_path))
     runs = run_batch.plan_runs()

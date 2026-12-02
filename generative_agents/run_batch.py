@@ -110,9 +110,15 @@ def roster(agents):
 
 
 def order_for(seed, agents):
-    names = list(roster(agents))
-    random.Random(seed).shuffle(names)
-    return names
+    # 先打乱 10 人基线名单,再把多出来的人打乱后接在后面:20 人对照和 10 人基线
+    # 在同一个种子下第一个听到消息的人相同,两者只差在人数上
+    core = roster(10)
+    rng = random.Random(seed)
+    names = list(core)
+    rng.shuffle(names)
+    extra = [n for n in roster(agents) if n not in core]
+    rng.shuffle(extra)
+    return names + extra
 
 
 def message_text(message_id):
